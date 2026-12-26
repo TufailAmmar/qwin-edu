@@ -1,95 +1,78 @@
 #include <windows.h>
 #include <stdio.h>
 #include <tlhelp32.h>
-#include <string.h>
-
-DWORD GetProcessIdByName(const char* procName) {
-    PROCESSENTRY32 entry;
-    entry.dwSize = sizeof(PROCESSENTRY32);
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-
-    if (Process32First(snapshot, &entry)) {
-        do {
-            if (_stricmp(entry.szExeFile, procName) == 0) {
-                CloseHandle(snapshot);
-                return entry.th32ProcessID;
-            }
-        } while (Process32Next(snapshot, &entry));
-    }
-    CloseHandle(snapshot);
-    return 0;
-}
 
 int main(int argc, char* argv[]) {
     if (argc < 3) {
-        printf("=== Universal HWID Injector ===\n");
-        printf("Usage: injector.exe <TargetProcess.exe> <HookDll.dll>\n");
-        printf("Example: injector.exe FenixToolPro.exe C:\\hooks\\hwid_hook.dll\n");
+        printf("=== Suspend-Inject-Resume Injector (Parent-Child Mode) ===\n");
+        printf("Usage: sir_injector.exe <TargetPath.exe> <HookDll.dll>\n");
         return 1;
     }
 
-    const char* targetProcess = argv[1];
+    const char* targetPath = argv[1];
     const char* dllPath = argv[2];
 
-    printf("[*] Searching for process: %s ...\n", targetProcess);
-    DWORD pid = GetProcessIdByName(targetProcess);
+    printf("[*] Starting process in SUSPENDED mode: %s\n", targetPath);
 
-    if (!pid) {
-        printf("[!] Error: Process '%s' not found. Is it running?\n", targetProcess);
-        return 1;
-    }
-    printf("[+] Found PID: %d\n", pid);
+    STARTUPINFO si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
 
-    HANDLE hProcess = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
-    if (!hProcess) {
-        printf("[!] Error: Cannot open process. Try running as Administrator.\n");
+    // 1. Create Process in Suspended State
+    if (!CreateProcessA(NULL, (LPSTR)targetPath, NULL, NULL, FALSE,
+                        CREATE_SUSPENDED, NULL, NULL, &si, &pi)) {
+        printf("[!] Error: Could not start process. Error: %d\n", GetLastError());
         return 1;
     }
 
-    // Allocate memory for DLL path
+    printf("[+] Process Started (PID: %d). Thread Suspended.\n", pi.dwProcessId);
+    printf("[*] Injecting DLL: %s\n", dllPath);
+
+    // 2. Allocate Memory for DLL Path
     size_t pathLen = strlen(dllPath) + 1;
-    void* remoteMem = VirtualAllocEx(hProcess, NULL, pathLen, MEM_COMMIT, PAGE_READWRITE);
+    void* remoteMem = VirtualAllocEx(pi.hProcess, NULL, pathLen, MEM_COMMIT, PAGE_READWRITE);
 
     if (!remoteMem) {
         printf("[!] Error: VirtualAllocEx failed.\n");
-        CloseHandle(hProcess);
+        TerminateProcess(pi.hProcess, 0);
         return 1;
     }
 
-    // Write DLL path
-    if (!WriteProcessMemory(hProcess, remoteMem, dllPath, pathLen, NULL)) {
-        printf("[!] Error: WriteProcessMemory failed.\n");
-        VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
-        CloseHandle(hProcess);
-        return 1;
-    }
+    // 3. Write DLL Path
+    WriteProcessMemory(pi.hProcess, remoteMem, dllPath, pathLen, NULL);
 
-    // Create Remote Thread
+    // 4. Create Remote Thread to Load Library
     HMODULE hKernel = GetModuleHandleA("kernel32.dll");
     LPTHREAD_START_ROUTINE loadLibAddr = (LPTHREAD_START_ROUTINE)GetProcAddress(hKernel, "LoadLibraryA");
 
-    HANDLE hThread = CreateRemoteThread(hProcess, NULL, 0, loadLibAddr, remoteMem, 0, NULL);
+    HANDLE hThread = CreateRemoteThread(pi.hProcess, NULL, 0, loadLibAddr, remoteMem, 0, NULL);
 
     if (hThread) {
-        printf("[+] Injection successful! Waiting for DLL to initialize...\n");
         WaitForSingleObject(hThread, INFINITE);
-
-        DWORD exitCode = 0;
-        GetExitCodeThread(hThread, &exitCode);
-        if (exitCode != 0) {
-            printf("[+] DLL Loaded Successfully (Return Code: %d)\n", exitCode);
-        } else {
-            printf("[!] DLL Load Failed or Returned False.\n");
-        }
-
         CloseHandle(hThread);
+        printf("[+] DLL Injected Successfully.\n");
     } else {
         printf("[!] Error: CreateRemoteThread failed.\n");
     }
 
-    VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
-    CloseHandle(hProcess);
+    // Cleanup memory
+    VirtualFreeEx(pi.hProcess, remoteMem, 0, MEM_RELEASE);
 
-    printf("[*] Done.\n");
+    // 5. RESUME THE PROCESS
+    printf("[*] Resuming Process...\n");
+    ResumeThread(pi.hThread);
+
+    // We don't close handles yet because we need to wait for the process
+
+    printf("[+] App is running. Injector will stay alive until you close the app.\n");
+    printf("[*] Waiting for target process to exit...\n");
+
+    // 6. WAIT FOR CHILD PROCESS TO EXIT
+    WaitForSingleObject(pi.hProcess, INFINITE);
+
+    printf("[*] Target process exited. Closing injector.\n");
+
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
     return 0;
 }
