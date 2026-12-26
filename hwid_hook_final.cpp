@@ -69,33 +69,33 @@ typedef struct _PEB {
 #define SHARED_MEM_SIZE 32768
 
 typedef struct _HWID_SHARED_MEM {
-    DWORD   Magic;                      // 0x0000
-    DWORD   Version;                    // 0x0004
-    WCHAR   SMBIOS_UUID[64];            // 0x0008
-    WCHAR   Baseboard_Serial[64];       // 0x0088
-    WCHAR   Baseboard_Manufacturer[64]; // 0x0108
-    WCHAR   Baseboard_Product[64];      // 0x0188
-    WCHAR   System_Serial[64];          // 0x0208
-    WCHAR   BIOS_Vendor[64];            // 0x0288
-    WCHAR   BIOS_Version[64];           // 0x0308
-    WCHAR   CPU_ID[32];                 // 0x0388
-    WCHAR   CPU_Name[128];              // 0x03C8
-    WCHAR   Disk_Serial[64];            // 0x04C8
-    WCHAR   Disk_Model[128];            // 0x0548
-    WCHAR   System_Manufacturer[64];    // 0x0648
-    WCHAR   System_Product[128];        // 0x06C8
+    DWORD   Magic;
+    DWORD   Version;
+    WCHAR   SMBIOS_UUID[64];
+    WCHAR   Baseboard_Serial[64];
+    WCHAR   Baseboard_Manufacturer[64];
+    WCHAR   Baseboard_Product[64];
+    WCHAR   System_Serial[64];
+    WCHAR   BIOS_Vendor[64];
+    WCHAR   BIOS_Version[64];
+    WCHAR   CPU_ID[32];
+    WCHAR   CPU_Name[128];
+    WCHAR   Disk_Serial[64];
+    WCHAR   Disk_Model[128];
+    WCHAR   System_Manufacturer[64];
+    WCHAR   System_Product[128];
 
-    BYTE    Padding[21060];             // Padding to reach 0x5A0C
+    BYTE    Padding[21060];
 
-    DWORD   Volume_Serial;              // 0x5A0C (23052)
-    BYTE    MAC_Raw[6];                 // 0x5A10 (23056)
-    BYTE    MAC_Padding[2];             // 0x5A16
-    WCHAR   Machine_Guid[64];           // 0x5A18 (23064)
+    DWORD   Volume_Serial;
+    BYTE    MAC_Raw[6];
+    BYTE    MAC_Padding[2];
+    WCHAR   Machine_Guid[64];
 
-    BYTE    Host_Padding[512];          // Padding to reach Host Names
+    BYTE    Host_Padding[512];
 
-    WCHAR   Host_Name_1[128];           // 0x5C18 (23576)
-    WCHAR   Host_Name_2[128];           // 0x5C98 (23704)
+    WCHAR   Host_Name_1[128];
+    WCHAR   Host_Name_2[128];
 
     BYTE    Remaining[SHARED_MEM_SIZE - 0x5D98];
 } HWID_SHARED_MEM, *PHWID_SHARED_MEM;
@@ -143,10 +143,7 @@ void LogToFile(const char* msg) {
 // ============================================================
 static void ReadHwidSharedMemory() {
     HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\IRFAN_HWID");
-    if (!hMap) {
-        LogToFile("[HWID] Shared Memory NOT Found.");
-        return;
-    }
+    if (!hMap) return;
 
     LPVOID pView = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, SHARED_MEM_SIZE);
     if (pView && *(DWORD*)pView == 0x55465852) {
@@ -158,8 +155,6 @@ static void ReadHwidSharedMemory() {
         char buf[100];
         sprintf(buf, "[HWID] Data Loaded. Serial: 0x%08X", g_cachedHwid.Volume_Serial);
         LogToFile(buf);
-    } else {
-        LogToFile("[HWID] Invalid Magic Number.");
     }
     if (pView) UnmapViewOfFile(pView);
     if (hMap) CloseHandle(hMap);
@@ -195,17 +190,18 @@ BOOL WINAPI HookedGetCompNameExW(COMPUTER_NAME_FORMAT fmt, LPWSTR buf, LPDWORD s
     return RealGetCompNameExW(fmt, buf, size);
 }
 
+// --- AGGRESSIVE DEVICE IO CONTROL HOOK ---
 BOOL WINAPI HookedDeviceIoControl(HANDLE hDevice, DWORD dwCode, LPVOID inBuf, DWORD inSize,
                                   LPVOID outBuf, DWORD outSize, LPDWORD bytesRet, LPOVERLAPPED overlapped) {
     BOOL res = RealDeviceIoControl(hDevice, dwCode, inBuf, inSize, outBuf, outSize, bytesRet, overlapped);
 
     if (g_hwidCached && outBuf && bytesRet && *bytesRet > 0) {
-        // Log EVERY DeviceIoControl code to see what Pandora is using
+        // Log EVERY code to identify what Pandora uses
         char log[100];
-        sprintf(log, "[HOOK] DeviceIoControl Code: 0x%08X", dwCode);
+        sprintf(log, "[HOOK] DioCtrl Code: 0x%08X | Size: %d", dwCode, *bytesRet);
         LogToFile(log);
 
-        // Spoof Storage Query (0x2D1400)
+        // 1. Standard Storage Query (0x2D1400)
         if (dwCode == 0x2D1400 && *bytesRet >= 48) {
             ULONG serialOffset = *(ULONG*)((BYTE*)outBuf + 24);
             if (serialOffset != 0 && serialOffset < *bytesRet) {
@@ -217,6 +213,21 @@ BOOL WINAPI HookedDeviceIoControl(HANDLE hDevice, DWORD dwCode, LPVOID inBuf, DW
                     LogToFile("[HOOK] DiskSerial (StorageQuery) Spoofed.");
                 }
             }
+        }
+
+        // 2. SMART RCV DRIVE DATA (0x2D1080) - Common in GSM Tools
+        if (dwCode == 0x2D1080 && *bytesRet >= 20) {
+             // SMART data usually has serial at offset 10-29 in the buffer
+             // This is a generic attempt; structure varies by driver
+             char ansiSerial[128] = {0};
+             WideCharToMultiByte(CP_ACP, 0, g_cachedHwid.Disk_Serial, -1, ansiSerial, sizeof(ansiSerial), NULL, NULL);
+
+             // Overwrite bytes 10 to 30 with our serial
+             if (*bytesRet > 30) {
+                 memset((BYTE*)outBuf + 10, 0, 20); // Clear old
+                 strncpy((char*)outBuf + 10, ansiSerial, 19);
+                 LogToFile("[HOOK] DiskSerial (SMART) Attempted Spoof.");
+             }
         }
     }
     return res;
@@ -230,7 +241,6 @@ LONG WINAPI HookedRegQueryValueExW(HKEY hKey, LPCWSTR valName, LPDWORD reserved,
             memcpy(data, g_cachedHwid.Machine_Guid, len + sizeof(WCHAR));
             *dataSize = len;
             if (type) *type = REG_SZ;
-            LogToFile("[HOOK] MachineGuid Spoofed.");
             return ERROR_SUCCESS;
         }
     }
@@ -247,7 +257,6 @@ ULONG WINAPI HookedGetAdaptersAddr(ULONG family, ULONG flags, PVOID reserved, PV
             if (*pLen > 0 && *pLen <= 8) {
                 memcpy(pAddr, g_cachedHwid.MAC_Raw, 6);
                 *pLen = 6;
-                LogToFile("[HOOK] MAC Address Spoofed (Raw).");
             }
             PVOID* pNext = (PVOID*)(p + 4);
             p = (BYTE*)*pNext;
@@ -256,14 +265,10 @@ ULONG WINAPI HookedGetAdaptersAddr(ULONG family, ULONG flags, PVOID reserved, PV
     return res;
 }
 
-// WMI Hook
 const CLSID CLSID_WbemLocator = { 0x4590f811, 0x1d3a, 0x11d0, {0x89, 0x1f, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24} };
-
 HRESULT WINAPI HookedCoCreateInstance(REFCLSID rclsid, LPUNKNOWN pUnkOuter, DWORD dwClsContext, REFIID riid, LPVOID* ppv) {
     HRESULT res = RealCoCreateInstance(rclsid, pUnkOuter, dwClsContext, riid, ppv);
-    if (IsEqualGUID(rclsid, CLSID_WbemLocator)) {
-        LogToFile("[HOOK] WMI (WbemLocator) Intercepted.");
-    }
+    if (IsEqualGUID(rclsid, CLSID_WbemLocator)) LogToFile("[HOOK] WMI Intercepted.");
     return res;
 }
 
@@ -329,9 +334,6 @@ void InstallHooksEverywhere(const char* dll, const char* func, void* hookFn, voi
     }
 }
 
-// ============================================================
-// DllMain
-// ============================================================
 extern "C" __declspec(dllexport) BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hInst);
@@ -349,8 +351,6 @@ extern "C" __declspec(dllexport) BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reas
 
         LogToFile("[DLL] === Aggressive Hooks Installed ===");
     }
-    if (reason == DLL_PROCESS_DETACH) {
-        DeleteCriticalSection(&g_cs);
-    }
+    if (reason == DLL_PROCESS_DETACH) DeleteCriticalSection(&g_cs);
     return TRUE;
 }
