@@ -14,7 +14,7 @@ jobs:
       - name: Setup MSVC x86 toolchain
         uses: ilammy/msvc-dev-cmd@v1
         with:
-          architecture: x86
+          arch: x86
 
       - name: Build hook_dll.dll
         run: cl /EHsc /LD hook_dll.cpp /link /OUT:hook_dll.dll
