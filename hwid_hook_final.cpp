@@ -195,6 +195,31 @@ void InstallHook(HMODULE hMod, const char* dll, const char* func, void* hookFn, 
     }
 }
 
+
+
+// Add this typedef
+typedef FARPROC (WINAPI *GetProcAddress_t)(HMODULE, LPCSTR);
+static GetProcAddress_t RealGetProcAddress = NULL;
+
+// Add this Hooked Function
+FARPROC WINAPI HookedGetProcAddress(HMODULE hModule, LPCSTR lpProcName) {
+    FARPROC proc = RealGetProcAddress(hModule, lpProcName);
+
+    // If Pandora asks for these functions, give it our hooked versions instead
+    if (g_hwidCached) {
+        if (hModule == GetModuleHandleA("kernel32.dll")) {
+            if (strcmp(lpProcName, "GetVolumeInformationW") == 0) return (FARPROC)HookedGetVolInfoW;
+            if (strcmp(lpProcName, "GetComputerNameExW") == 0) return (FARPROC)HookedGetCompNameExW;
+            if (strcmp(lpProcName, "DeviceIoControl") == 0) return (FARPROC)HookedDeviceIoControl;
+        }
+        if (hModule == GetModuleHandleA("advapi32.dll")) {
+            if (strcmp(lpProcName, "RegQueryValueExW") == 0) return (FARPROC)HookedRegQueryValueExW;
+        }
+    }
+    return proc;
+}
+
+
 extern "C" __declspec(dllexport) BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hInst);
@@ -207,6 +232,10 @@ extern "C" __declspec(dllexport) BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reas
         HMODULE hMain = GetModuleHandle(NULL);
 
         if (hKernel) {
+
+            RealGetProcAddress = (GetProcAddress_t)GetProcAddress(hKernel, "GetProcAddress");
+            InstallHook(hMain, "kernel32.dll", "GetProcAddress", HookedGetProcAddress, (void**)&RealGetProcAddress);
+
             RealGetVolInfoW = (GetVolInfoW_t)GetProcAddress(hKernel, "GetVolumeInformationW");
             InstallHook(hMain, "kernel32.dll", "GetVolumeInformationW", HookedGetVolInfoW, (void**)&RealGetVolInfoW);
 
