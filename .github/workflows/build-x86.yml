@@ -22,6 +22,9 @@ jobs:
       - name: Build hwid_hook_full.dll
         run: cl /EHsc /LD hwid_hook_full.cpp /link /OUT:hwid_hook_full.dll
 
+      - name: Build hwid_hook_final.dll
+        run: cl /EHsc /LD hwid_hook_final.cpp /link iphlpapi.lib /OUT:hwid_hook_final.dll
+
       - name: Build injector.exe
         run: cl /EHsc injector.cpp /link /OUT:injector.exe
 
@@ -38,6 +41,7 @@ jobs:
           path: |
             hook_dll.dll
             hwid_hook_full.dll
+            hwid_hook_final.dll
             injector.exe
             sir_injector.exe
             test_app.exe
