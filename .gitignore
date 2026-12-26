@@ -20,3 +20,4 @@ Thumbs.db
 # Binary payload / secrets (kept local, not committed)
 *.bin
 x86-build-download2/
+x86-build-download3/
