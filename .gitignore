@@ -16,3 +16,6 @@
 
 # OS
 Thumbs.db
+
+# Binary payload / secrets (kept local, not committed)
+*.bin

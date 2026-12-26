@@ -19,35 +19,49 @@ static BOOL g_hwidCached = FALSE;
 // ============================================================
 // 2. Read Shared Memory Function
 // ============================================================
-void ReadHwidSharedMemory() {
-    // Try to open the mapping created by the Python script
-    HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\IRFAN_HWID");
+static void ReadHwidSharedMemory()
+{
+    const WCHAR *targetName = L"Local\\IRFAN_HWID";
 
-    if (!hMap) {
-        OutputDebugStringA("[DLL] Shared Memory 'Local\\IRFAN_HWID' not found.");
+    HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, targetName);
+
+    if (!hMap)
+    {
+        OutputDebugStringW(L"[DLL] Shared Memory not found.");
+        g_hwidCached = FALSE;
         return;
     }
 
-    PHWID_SHARED_MEM pView = (PHWID_SHARED_MEM)MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, sizeof(HWID_SHARED_MEM));
-    if (!pView) {
-        CloseHandle(hMap);
-        return;
-    }
+    // Map the FULL 32KB (32768 bytes) so we don't miss any data
+    PHWID_SHARED_MEM pView = (PHWID_SHARED_MEM)MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 32768);
 
-    // Check Magic Number to ensure data is valid
-    if (pView->Magic == 0x55465852) {
-        g_cachedHwid = *pView; // Copy entire struct
+    if (pView && pView->Magic == 0x55465852)
+    {
+        EnterCriticalSection(&g_hwidCriticalSection);
+
+        // Copy the full 32KB into our local cache
+        memcpy(&g_cachedHwid, pView, 32768);
+
         g_hwidCached = TRUE;
+        LeaveCriticalSection(&g_hwidCriticalSection);
 
+        OutputDebugStringW(L"[DLL] 32KB HWID Data Loaded Successfully!");
+
+        // Log the serial we just loaded to verify
         char logBuf[100];
-        sprintf(logBuf, "[DLL] HWID Loaded! Serial: 0x%08X", g_cachedHwid.Volume_Serial);
+        sprintf(logBuf, "[DLL] Cached Serial: 0x%08X", g_cachedHwid.Volume_Serial);
         OutputDebugStringA(logBuf);
-    } else {
-        OutputDebugStringA("[DLL] Shared Memory found but Magic Number is invalid.");
+    }
+    else
+    {
+        OutputDebugStringW(L"[DLL] Invalid Magic Number.");
+        g_hwidCached = FALSE;
     }
 
-    UnmapViewOfFile(pView);
-    CloseHandle(hMap);
+    if (pView)
+        UnmapViewOfFile(pView);
+    if (hMap)
+        CloseHandle(hMap);
 }
 
 // ============================================================
