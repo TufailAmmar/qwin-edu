@@ -1,14 +1,15 @@
+// Force Vista+ APIs
+#undef _WIN32_WINNT
 #define _WIN32_WINNT 0x0600
+#undef WINVER
 #define WINVER 0x0600
 
 #include <windows.h>
-#include <iphlpapi.h> // Includes IP_ADAPTER_ADDRESSES
-#include <winioctl.h> // Includes STORAGE_DEVICE_DESCRIPTOR
 #include <stdio.h>
 
-// ============================================================
-// Shared Memory Struct (Matches irfan_hwid.bin)
-// ============================================================
+// We include iphlpapi but we will treat the buffer as raw bytes to avoid SDK errors
+#include <iphlpapi.h>
+
 #define SHARED_MEM_SIZE 32768
 
 typedef struct _HWID_SHARED_MEM {
@@ -39,7 +40,6 @@ static HWID_SHARED_MEM g_cachedHwid = { 0 };
 static BOOL g_hwidCached = FALSE;
 static CRITICAL_SECTION g_cs;
 
-// Real API Pointers
 typedef BOOL (WINAPI *GetVolInfoW_t)(LPCWSTR, LPWSTR, DWORD, LPDWORD, LPDWORD, LPDWORD, LPWSTR, DWORD);
 static GetVolInfoW_t RealGetVolInfoW = NULL;
 
@@ -55,36 +55,25 @@ static RegQueryValueExW_t RealRegQueryValueExW = NULL;
 typedef ULONG (WINAPI *GetAdaptersAddr_t)(ULONG, ULONG, PVOID, PVOID, PULONG);
 static GetAdaptersAddr_t RealGetAdaptersAddr = NULL;
 
-// ============================================================
-// Shared Memory Reader
-// ============================================================
 static void ReadHwidSharedMemory() {
     HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\IRFAN_HWID");
     if (!hMap) return;
-
     LPVOID pView = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, SHARED_MEM_SIZE);
     if (pView && *(DWORD*)pView == 0x55465852) {
         EnterCriticalSection(&g_cs);
         memcpy(&g_cachedHwid, pView, SHARED_MEM_SIZE);
         g_hwidCached = TRUE;
         LeaveCriticalSection(&g_cs);
-        OutputDebugStringA("[HWID] Data Loaded.");
     }
     if (pView) UnmapViewOfFile(pView);
     if (hMap) CloseHandle(hMap);
 }
 
-// ============================================================
-// Hooked Functions
-// ============================================================
-
 BOOL WINAPI HookedGetVolInfoW(LPCWSTR root, LPWSTR nameBuf, DWORD nameSize,
                               LPDWORD serial, LPDWORD maxComp, LPDWORD flags,
                               LPWSTR fsName, DWORD fsSize) {
     BOOL res = RealGetVolInfoW(root, nameBuf, nameSize, serial, maxComp, flags, fsName, fsSize);
-    if (g_hwidCached && serial) {
-        *serial = g_cachedHwid.Volume_Serial;
-    }
+    if (g_hwidCached && serial) *serial = g_cachedHwid.Volume_Serial;
     return res;
 }
 
@@ -93,13 +82,8 @@ BOOL WINAPI HookedGetCompNameExW(COMPUTER_NAME_FORMAT fmt, LPWSTR buf, LPDWORD s
         const WCHAR* spoof = g_cachedHwid.Host_Name_1;
         if (fmt == ComputerNameDnsHostname || fmt == ComputerNameDnsDomain)
             spoof = g_cachedHwid.Host_Name_2;
-
         DWORD len = lstrlenW(spoof);
-        if (*size < len + 1) {
-            *size = len + 1;
-            SetLastError(ERROR_MORE_DATA);
-            return FALSE;
-        }
+        if (*size < len + 1) { *size = len + 1; SetLastError(ERROR_MORE_DATA); return FALSE; }
         lstrcpyW(buf, spoof);
         *size = len;
         return TRUE;
@@ -111,16 +95,16 @@ BOOL WINAPI HookedDeviceIoControl(HANDLE hDevice, DWORD dwCode, LPVOID inBuf, DW
                                   LPVOID outBuf, DWORD outSize, LPDWORD bytesRet, LPOVERLAPPED overlapped) {
     BOOL res = RealDeviceIoControl(hDevice, dwCode, inBuf, inSize, outBuf, outSize, bytesRet, overlapped);
 
-    // Spoof Disk Serial (IOCTL_STORAGE_QUERY_PROPERTY is 0x2D1400)
-    if (g_hwidCached && dwCode == 0x2D1400 && outBuf && bytesRet && *bytesRet >= sizeof(STORAGE_DEVICE_DESCRIPTOR)) {
-        PSTORAGE_DEVICE_DESCRIPTOR desc = (PSTORAGE_DEVICE_DESCRIPTOR)outBuf;
-        if (desc->SerialNumberOffset != 0) {
+    if (g_hwidCached && dwCode == 0x2D1400 && outBuf && bytesRet && *bytesRet >= 48) { // 48 is min size of STORAGE_DEVICE_DESCRIPTOR
+        // Manual offset calculation to avoid needing the full struct definition from SDK
+        // SerialNumberOffset is at byte 24 in STORAGE_DEVICE_DESCRIPTOR
+        ULONG serialOffset = *(ULONG*)((BYTE*)outBuf + 24);
+        if (serialOffset != 0 && serialOffset < *bytesRet) {
             char ansiSerial[128] = {0};
             WideCharToMultiByte(CP_ACP, 0, g_cachedHwid.Disk_Serial, -1, ansiSerial, sizeof(ansiSerial), NULL, NULL);
-
-            // Safety check before writing
-            if (desc->SerialNumberOffset + strlen(ansiSerial) < outSize) {
-                char* dest = (char*)outBuf + desc->SerialNumberOffset;
+            char* dest = (char*)outBuf + serialOffset;
+            // Ensure we don't overflow
+            if (serialOffset + strlen(ansiSerial) < *bytesRet) {
                 strcpy(dest, ansiSerial);
             }
         }
@@ -130,7 +114,6 @@ BOOL WINAPI HookedDeviceIoControl(HANDLE hDevice, DWORD dwCode, LPVOID inBuf, DW
 
 LONG WINAPI HookedRegQueryValueExW(HKEY hKey, LPCWSTR valName, LPDWORD reserved, LPDWORD type, LPBYTE data, LPDWORD dataSize) {
     LONG res = RealRegQueryValueExW(hKey, valName, reserved, type, data, dataSize);
-
     if (g_hwidCached && valName && lstrcmpW(valName, L"MachineGuid") == 0) {
         DWORD len = lstrlenW(g_cachedHwid.Machine_Guid) * sizeof(WCHAR);
         if (data && *dataSize >= len + sizeof(WCHAR)) {
@@ -143,39 +126,48 @@ LONG WINAPI HookedRegQueryValueExW(HKEY hKey, LPCWSTR valName, LPDWORD reserved,
     return res;
 }
 
+// MAC Hook: We use PVOID and manual offset access to avoid IP_ADAPTER_ADDRESSES SDK issues
 ULONG WINAPI HookedGetAdaptersAddr(ULONG family, ULONG flags, PVOID reserved, PVOID buf, PULONG outLen) {
     ULONG res = RealGetAdaptersAddr(family, flags, reserved, buf, outLen);
 
-    if (g_hwidCached && buf && res == NO_ERROR) {
-        PIP_ADAPTER_ADDRESSES pCurr = (IP_ADAPTER_ADDRESSES*)buf;
-        while (pCurr) {
-            if (pCurr->PhysicalAddressLength > 0) {
+    if (g_hwidCached && buf && res == 0) {
+        // In IP_ADAPTER_ADDRESSES, PhysicalAddress is at offset 48 (x86) or 56 (x64).
+        // PhysicalAddressLength is at offset 44 (x86) or 52 (x64).
+        // Since we are x86 only:
+        // Offset 44: PhysicalAddressLength (ULONG)
+        // Offset 48: PhysicalAddress (UCHAR[8])
+
+        BYTE* p = (BYTE*)buf;
+        // We iterate through the linked list. The 'Next' pointer is at offset 4 in x86.
+        while (p != NULL) {
+            ULONG* pLen = (ULONG*)(p + 44);
+            BYTE* pAddr = (BYTE*)(p + 48);
+
+            // Safety check: if length is 0 or huge, break
+            if (*pLen > 0 && *pLen <= 8) {
                 const WCHAR* macStr = g_cachedHwid.MAC_Address;
                 for (int i = 0; i < 6 && macStr[i*3]; i++) {
                     WCHAR hex[3] = { macStr[i*3], macStr[i*3+1], 0 };
-                    pCurr->PhysicalAddress[i] = (BYTE)wcstol(hex, NULL, 16);
+                    pAddr[i] = (BYTE)wcstol(hex, NULL, 16);
                 }
-                pCurr->PhysicalAddressLength = 6;
+                *pLen = 6;
             }
-            pCurr = pCurr->Next;
+
+            // Get Next pointer (offset 4 in x86 IP_ADAPTER_ADDRESSES)
+            PVOID* pNext = (PVOID*)(p + 4);
+            p = (BYTE*)*pNext;
         }
     }
     return res;
 }
 
-// ============================================================
-// IAT Helper
-// ============================================================
 void* GetIATSlot(HMODULE mod, const char* dll, const char* func) {
     PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)mod;
     if (dos->e_magic != IMAGE_DOS_SIGNATURE) return NULL;
-
     PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)((BYTE*)mod + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE) return NULL;
-
     DWORD impRVA = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
     if (!impRVA) return NULL;
-
     PIMAGE_IMPORT_DESCRIPTOR imp = (PIMAGE_IMPORT_DESCRIPTOR)((BYTE*)mod + impRVA);
     for (; imp->Name; imp++) {
         if (_stricmp((const char*)((BYTE*)mod + imp->Name), dll) == 0) {
