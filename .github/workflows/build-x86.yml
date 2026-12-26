@@ -19,8 +19,14 @@ jobs:
       - name: Build hook_dll.dll
         run: cl /EHsc /LD hook_dll.cpp /link /OUT:hook_dll.dll
 
+      - name: Build hwid_hook_full.dll
+        run: cl /EHsc /LD hwid_hook_full.cpp /link /OUT:hwid_hook_full.dll
+
       - name: Build injector.exe
         run: cl /EHsc injector.cpp /link /OUT:injector.exe
+
+      - name: Build sir_injector.exe
+        run: cl /EHsc sir_injector.cpp /link /OUT:sir_injector.exe
 
       - name: Build test_app.exe
         run: cl /EHsc test_app.cpp /link /OUT:test_app.exe
@@ -31,5 +37,7 @@ jobs:
           name: x86-binaries
           path: |
             hook_dll.dll
+            hwid_hook_full.dll
             injector.exe
+            sir_injector.exe
             test_app.exe
