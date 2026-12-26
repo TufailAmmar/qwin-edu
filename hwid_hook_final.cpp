@@ -10,7 +10,6 @@
 
 // ============================================================
 // Forwarders for version.dll Hijacking
-// These ensure Pandora doesn't crash when it calls standard version functions
 // ============================================================
 #pragma comment(linker, "/EXPORT:GetFileVersionInfoA=C:\\Windows\\System32\\version.GetFileVersionInfoA")
 #pragma comment(linker, "/EXPORT:GetFileVersionInfoByHandle=C:\\Windows\\System32\\version.GetFileVersionInfoByHandle")
@@ -31,7 +30,37 @@
 #pragma comment(linker, "/EXPORT:VerQueryValueW=C:\\Windows\\System32\\version.VerQueryValueW")
 
 // ============================================================
-// Shared Memory Struct (Matches irfan_hwid.bin)
+// Manual PEB Definitions (Required for Aggressive Hooking)
+// ============================================================
+typedef struct _PEB_LDR_DATA {
+    BYTE Reserved1[8];
+    PVOID Reserved2[3];
+    LIST_ENTRY InLoadOrderModuleList;
+} PEB_LDR_DATA, *PPEB_LDR_DATA;
+
+typedef struct _LDR_DATA_TABLE_ENTRY {
+    LIST_ENTRY InLoadOrderLinks;
+    LIST_ENTRY InMemoryOrderLinks;
+    LIST_ENTRY InInitializationOrderLinks;
+    PVOID DllBase;
+    PVOID EntryPoint;
+    ULONG SizeOfImage;
+    UNICODE_STRING FullDllName;
+    UNICODE_STRING BaseDllName;
+    // ... remaining fields omitted for brevity
+} LDR_DATA_TABLE_ENTRY, *PLDR_DATA_TABLE_ENTRY;
+
+typedef struct _PEB {
+    BYTE Reserved1[2];
+    BYTE BeingDebugged;
+    BYTE Reserved2[1];
+    PVOID Reserved3[2];
+    PPEB_LDR_DATA Ldr;
+    // ... remaining fields omitted
+} PEB, *PPEB;
+
+// ============================================================
+// Shared Memory Struct
 // ============================================================
 #define SHARED_MEM_SIZE 32768
 
@@ -80,7 +109,7 @@ typedef ULONG (WINAPI *GetAdaptersAddr_t)(ULONG, ULONG, PVOID, PVOID, PULONG);
 static GetAdaptersAddr_t RealGetAdaptersAddr = NULL;
 
 // ============================================================
-// Logging Helper (File + DebugView)
+// Logging Helper
 // ============================================================
 void LogToFile(const char* msg) {
     HANDLE hLog = CreateFileA("C:\\Users\\Public\\hook_log.txt", GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_ALWAYS, 0, NULL);
@@ -115,7 +144,7 @@ static void ReadHwidSharedMemory() {
         sprintf(buf, "[HWID] Data Loaded. Serial: 0x%08X", g_cachedHwid.Volume_Serial);
         LogToFile(buf);
     } else {
-        LogToFile("[HWID] Invalid Magic Number in Shared Memory.");
+        LogToFile("[HWID] Invalid Magic Number.");
     }
     if (pView) UnmapViewOfFile(pView);
     if (hMap) CloseHandle(hMap);
@@ -124,7 +153,6 @@ static void ReadHwidSharedMemory() {
 // ============================================================
 // Hooked Functions
 // ============================================================
-
 BOOL WINAPI HookedGetVolInfoW(LPCWSTR root, LPWSTR nameBuf, DWORD nameSize,
                               LPDWORD serial, LPDWORD maxComp, LPDWORD flags,
                               LPWSTR fsName, DWORD fsSize) {
@@ -154,9 +182,8 @@ BOOL WINAPI HookedGetCompNameExW(COMPUTER_NAME_FORMAT fmt, LPWSTR buf, LPDWORD s
 BOOL WINAPI HookedDeviceIoControl(HANDLE hDevice, DWORD dwCode, LPVOID inBuf, DWORD inSize,
                                   LPVOID outBuf, DWORD outSize, LPDWORD bytesRet, LPOVERLAPPED overlapped) {
     BOOL res = RealDeviceIoControl(hDevice, dwCode, inBuf, inSize, outBuf, outSize, bytesRet, overlapped);
-
     if (g_hwidCached && dwCode == 0x2D1400 && outBuf && bytesRet && *bytesRet >= 48) {
-        ULONG serialOffset = *(ULONG*)((BYTE*)outBuf + 24); // Manual offset for STORAGE_DEVICE_DESCRIPTOR
+        ULONG serialOffset = *(ULONG*)((BYTE*)outBuf + 24);
         if (serialOffset != 0 && serialOffset < *bytesRet) {
             char ansiSerial[128] = {0};
             WideCharToMultiByte(CP_ACP, 0, g_cachedHwid.Disk_Serial, -1, ansiSerial, sizeof(ansiSerial), NULL, NULL);
@@ -187,13 +214,11 @@ LONG WINAPI HookedRegQueryValueExW(HKEY hKey, LPCWSTR valName, LPDWORD reserved,
 
 ULONG WINAPI HookedGetAdaptersAddr(ULONG family, ULONG flags, PVOID reserved, PVOID buf, PULONG outLen) {
     ULONG res = RealGetAdaptersAddr(family, flags, reserved, buf, outLen);
-
     if (g_hwidCached && buf && res == 0) {
         BYTE* p = (BYTE*)buf;
         while (p != NULL) {
-            ULONG* pLen = (ULONG*)(p + 44); // x86 Offset for PhysicalAddressLength
-            BYTE* pAddr = (BYTE*)(p + 48);  // x86 Offset for PhysicalAddress
-
+            ULONG* pLen = (ULONG*)(p + 44);
+            BYTE* pAddr = (BYTE*)(p + 48);
             if (*pLen > 0 && *pLen <= 8) {
                 const WCHAR* macStr = g_cachedHwid.MAC_Address;
                 for (int i = 0; i < 6 && macStr[i*3]; i++) {
@@ -203,8 +228,7 @@ ULONG WINAPI HookedGetAdaptersAddr(ULONG family, ULONG flags, PVOID reserved, PV
                 *pLen = 6;
                 LogToFile("[HOOK] MAC Address Spoofed.");
             }
-
-            PVOID* pNext = (PVOID*)(p + 4); // x86 Offset for Next pointer
+            PVOID* pNext = (PVOID*)(p + 4);
             p = (BYTE*)*pNext;
         }
     }
@@ -219,13 +243,10 @@ void* GetIATSlot(HMODULE mod, const char* dll, const char* func) {
     __try {
         PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)mod;
         if (dos->e_magic != IMAGE_DOS_SIGNATURE) return NULL;
-
         PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)((BYTE*)mod + dos->e_lfanew);
         if (nt->Signature != IMAGE_NT_SIGNATURE) return NULL;
-
         DWORD impRVA = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
         if (!impRVA) return NULL;
-
         PIMAGE_IMPORT_DESCRIPTOR imp = (PIMAGE_IMPORT_DESCRIPTOR)((BYTE*)mod + impRVA);
         for (; imp->Name; imp++) {
             __try {
@@ -234,7 +255,6 @@ void* GetIATSlot(HMODULE mod, const char* dll, const char* func) {
                     PIMAGE_THUNK_DATA thunk = (PIMAGE_THUNK_DATA)((BYTE*)mod + imp->FirstThunk);
                     PIMAGE_THUNK_DATA orig = (PIMAGE_THUNK_DATA)((BYTE*)mod + imp->OriginalFirstThunk);
                     if (!thunk || !orig) continue;
-
                     for (int i = 0; orig[i].u1.AddressOfData; i++) {
                         if (!(orig[i].u1.Ordinal & IMAGE_ORDINAL_FLAG)) {
                             PIMAGE_IMPORT_BY_NAME name = (PIMAGE_IMPORT_BY_NAME)((BYTE*)mod + orig[i].u1.AddressOfData);
@@ -262,19 +282,21 @@ void InstallHookOnModule(HMODULE hMod, const char* dll, const char* func, void* 
 }
 
 void InstallHooksEverywhere(const char* dll, const char* func, void* hookFn, void** realFn) {
-    // 1. Hook Main EXE
     InstallHookOnModule(GetModuleHandle(NULL), dll, func, hookFn, realFn);
 
-    // 2. Hook ALL other loaded DLLs via PEB
+    // Walk PEB to hook ALL loaded DLLs
     PPEB peb = (PPEB)__readfsdword(0x30);
+    if (!peb || !peb->Ldr) return;
+
     PLIST_ENTRY head = &peb->Ldr->InLoadOrderModuleList;
     PLIST_ENTRY curr = head->Flink;
 
     while (curr != head) {
         PLDR_DATA_TABLE_ENTRY entry = (PLDR_DATA_TABLE_ENTRY)curr;
         HMODULE hMod = (HMODULE)entry->DllBase;
-        // Avoid hooking ourselves recursively
-        if (hMod != GetModuleHandle(L"version.dll")) {
+
+        // Avoid hooking ourselves to prevent recursion
+        if (hMod != GetModuleHandleA("version.dll")) {
             InstallHookOnModule(hMod, dll, func, hookFn, realFn);
         }
         curr = curr->Flink;
@@ -282,7 +304,7 @@ void InstallHooksEverywhere(const char* dll, const char* func, void* hookFn, voi
 }
 
 // ============================================================
-// DllMain Entry Point
+// DllMain
 // ============================================================
 extern "C" __declspec(dllexport) BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
@@ -290,10 +312,8 @@ extern "C" __declspec(dllexport) BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reas
         InitializeCriticalSection(&g_cs);
 
         LogToFile("[DLL] === DllMain Entered ===");
-
         ReadHwidSharedMemory();
 
-        // Install hooks on EVERY module for maximum coverage
         InstallHooksEverywhere("kernel32.dll", "GetVolumeInformationW", HookedGetVolInfoW, (void**)&RealGetVolInfoW);
         InstallHooksEverywhere("kernel32.dll", "GetComputerNameExW", HookedGetCompNameExW, (void**)&RealGetCompNameExW);
         InstallHooksEverywhere("kernel32.dll", "DeviceIoControl", HookedDeviceIoControl, (void**)&RealDeviceIoControl);
