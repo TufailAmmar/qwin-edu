@@ -29,7 +29,7 @@ jobs:
         run: cl /EHsc sir_injector.cpp /link /OUT:sir_injector.exe
 
       - name: Build test_app.exe
-        run: cl /EHsc test_app.cpp /link /OUT:test_app.exe
+        run: cl /EHsc test_app.cpp /link /OUT:test_app.exe advapi32.lib
 
       - name: Upload x86 binaries
         uses: actions/upload-artifact@v4
