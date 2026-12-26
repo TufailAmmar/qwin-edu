@@ -30,7 +30,7 @@
 #pragma comment(linker, "/EXPORT:VerQueryValueW=C:\\Windows\\System32\\version.VerQueryValueW")
 
 // ============================================================
-// Manual Internal Definitions (To avoid missing header errors)
+// Manual Internal Definitions
 // ============================================================
 typedef struct _UNICODE_STRING {
     USHORT Length;
@@ -64,32 +64,42 @@ typedef struct _PEB {
 } PEB, *PPEB;
 
 // ============================================================
-// Shared Memory Struct
+// Shared Memory Struct (Corrected Offsets from Hex Dump)
 // ============================================================
 #define SHARED_MEM_SIZE 32768
 
 typedef struct _HWID_SHARED_MEM {
-    DWORD   Magic;
-    DWORD   Version;
-    WCHAR   SMBIOS_UUID[64];
-    WCHAR   Baseboard_Serial[64];
-    WCHAR   Baseboard_Manufacturer[64];
-    WCHAR   Baseboard_Product[64];
-    WCHAR   System_Serial[64];
-    WCHAR   BIOS_Vendor[64];
-    WCHAR   BIOS_Version[64];
-    WCHAR   CPU_ID[32];
-    WCHAR   CPU_Name[128];
-    WCHAR   Disk_Serial[64];
-    WCHAR   Disk_Model[128];
-    WCHAR   System_Manufacturer[64];
-    WCHAR   System_Product[128];
-    DWORD   Volume_Serial;
-    WCHAR   MAC_Address[32];
-    WCHAR   Machine_Guid[64];
-    WCHAR   Host_Name_1[128];
-    WCHAR   Host_Name_2[128];
-    BYTE    Remaining[SHARED_MEM_SIZE - 0xAC0];
+    DWORD   Magic;                      // 0x0000
+    DWORD   Version;                    // 0x0004
+    WCHAR   SMBIOS_UUID[64];            // 0x0008
+    WCHAR   Baseboard_Serial[64];       // 0x0088
+    WCHAR   Baseboard_Manufacturer[64]; // 0x0108
+    WCHAR   Baseboard_Product[64];      // 0x0188
+    WCHAR   System_Serial[64];          // 0x0208
+    WCHAR   BIOS_Vendor[64];            // 0x0288
+    WCHAR   BIOS_Version[64];           // 0x0308
+    WCHAR   CPU_ID[32];                 // 0x0388
+    WCHAR   CPU_Name[128];              // 0x03C8
+    WCHAR   Disk_Serial[64];            // 0x04C8
+    WCHAR   Disk_Model[128];            // 0x0548
+    WCHAR   System_Manufacturer[64];    // 0x0648
+    WCHAR   System_Product[128];        // 0x06C8
+
+    // Padding to reach Offset 0x5A0C (23052)
+    BYTE    Padding[21060];
+
+    DWORD   Volume_Serial;              // 0x5A0C (23052)
+    BYTE    MAC_Raw[6];                 // 0x5A10 (23056) - Raw Bytes
+    BYTE    MAC_Padding[2];             // 0x5A16 (Alignment)
+    WCHAR   Machine_Guid[64];           // 0x5A18 (23064)
+
+    // Padding to reach Host Names (approx offset 0x5C18)
+    BYTE    Host_Padding[512];
+
+    WCHAR   Host_Name_1[128];           // 0x5C18 (23576)
+    WCHAR   Host_Name_2[128];           // 0x5C98 (23704)
+
+    BYTE    Remaining[SHARED_MEM_SIZE - 0x5D98];
 } HWID_SHARED_MEM, *PHWID_SHARED_MEM;
 
 static HWID_SHARED_MEM g_cachedHwid = { 0 };
@@ -224,13 +234,10 @@ ULONG WINAPI HookedGetAdaptersAddr(ULONG family, ULONG flags, PVOID reserved, PV
             ULONG* pLen = (ULONG*)(p + 44);
             BYTE* pAddr = (BYTE*)(p + 48);
             if (*pLen > 0 && *pLen <= 8) {
-                const WCHAR* macStr = g_cachedHwid.MAC_Address;
-                for (int i = 0; i < 6 && macStr[i*3]; i++) {
-                    WCHAR hex[3] = { macStr[i*3], macStr[i*3+1], 0 };
-                    pAddr[i] = (BYTE)wcstol(hex, NULL, 16);
-                }
+                // Copy RAW 6 bytes from our struct (offset 0x5A10)
+                memcpy(pAddr, g_cachedHwid.MAC_Raw, 6);
                 *pLen = 6;
-                LogToFile("[HOOK] MAC Address Spoofed.");
+                LogToFile("[HOOK] MAC Address Spoofed (Raw).");
             }
             PVOID* pNext = (PVOID*)(p + 4);
             p = (BYTE*)*pNext;
@@ -287,19 +294,13 @@ void InstallHookOnModule(HMODULE hMod, const char* dll, const char* func, void* 
 
 void InstallHooksEverywhere(const char* dll, const char* func, void* hookFn, void** realFn) {
     InstallHookOnModule(GetModuleHandle(NULL), dll, func, hookFn, realFn);
-
-    // Walk PEB to hook ALL loaded DLLs
     PPEB peb = (PPEB)__readfsdword(0x30);
     if (!peb || !peb->Ldr) return;
-
     PLIST_ENTRY head = &peb->Ldr->InLoadOrderModuleList;
     PLIST_ENTRY curr = head->Flink;
-
     while (curr != head) {
         PLDR_DATA_TABLE_ENTRY entry = (PLDR_DATA_TABLE_ENTRY)curr;
         HMODULE hMod = (HMODULE)entry->DllBase;
-
-        // Avoid hooking ourselves to prevent recursion
         if (hMod != GetModuleHandleA("version.dll")) {
             InstallHookOnModule(hMod, dll, func, hookFn, realFn);
         }
