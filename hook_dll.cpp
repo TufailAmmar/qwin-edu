@@ -1,24 +1,78 @@
 #include <windows.h>
 #include <stdio.h>
 
-// Typedef for the real function
+// ============================================================
+// 1. Define the Struct (Must match your Python/C++ Writer exactly)
+// ============================================================
+typedef struct _HWID_SHARED_MEM {
+    DWORD   Magic;              // Offset 0x00
+    DWORD   Version;            // Offset 0x04
+    // ... (Skipping other fields for brevity, we only care about Serial for now) ...
+    // Based on previous calculation, Volume_Serial is at offset 2056
+    unsigned char padding[2048];
+    DWORD   Volume_Serial;      // Offset 0x808 (2056)
+} HWID_SHARED_MEM, *PHWID_SHARED_MEM;
+
+static HWID_SHARED_MEM g_cachedHwid = { 0 };
+static BOOL g_hwidCached = FALSE;
+
+// ============================================================
+// 2. Read Shared Memory Function
+// ============================================================
+void ReadHwidSharedMemory() {
+    // Try to open the mapping created by the Python script
+    HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\IRFAN_HWID");
+
+    if (!hMap) {
+        OutputDebugStringA("[DLL] Shared Memory 'Local\\IRFAN_HWID' not found.");
+        return;
+    }
+
+    PHWID_SHARED_MEM pView = (PHWID_SHARED_MEM)MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, sizeof(HWID_SHARED_MEM));
+    if (!pView) {
+        CloseHandle(hMap);
+        return;
+    }
+
+    // Check Magic Number to ensure data is valid
+    if (pView->Magic == 0x55465852) {
+        g_cachedHwid = *pView; // Copy entire struct
+        g_hwidCached = TRUE;
+
+        char logBuf[100];
+        sprintf(logBuf, "[DLL] HWID Loaded! Serial: 0x%08X", g_cachedHwid.Volume_Serial);
+        OutputDebugStringA(logBuf);
+    } else {
+        OutputDebugStringA("[DLL] Shared Memory found but Magic Number is invalid.");
+    }
+
+    UnmapViewOfFile(pView);
+    CloseHandle(hMap);
+}
+
+// ============================================================
+// 3. Hooking Logic
+// ============================================================
 typedef BOOL (WINAPI *GetVolInfoW_t)(LPCWSTR, LPWSTR, DWORD, LPDWORD, LPDWORD, LPDWORD, LPWSTR, DWORD);
 static GetVolInfoW_t RealGetVolInfoW = NULL;
 
-// Our Hook
-BOOL WINAPI HookedGetVolInfoW(LPCWSTR root, LPWSTR nameBuf, DWORD nameSize, 
-                              LPDWORD serial, LPDWORD maxComp, LPDWORD flags, 
+BOOL WINAPI HookedGetVolInfoW(LPCWSTR root, LPWSTR nameBuf, DWORD nameSize,
+                              LPDWORD serial, LPDWORD maxComp, LPDWORD flags,
                               LPWSTR fsName, DWORD fsSize) {
-    
-    // 1. Call original to keep app stable
+
+    // Call original first
     BOOL res = RealGetVolInfoW(root, nameBuf, nameSize, serial, maxComp, flags, fsName, fsSize);
-    
-    // 2. SPOOF THE SERIAL
-    if (serial) *serial = 0xDEADBEEF; 
-    
-    // 3. Log it
-    OutputDebugStringA("[DLL] Hook Triggered! Serial set to 0xDEADBEEF");
-    
+
+    // SPOOF LOGIC
+    if (serial) {
+        if (g_hwidCached) {
+            *serial = g_cachedHwid.Volume_Serial; // Use value from Shared Memory
+        } else {
+            *serial = 0xDEADBEEF; // Fallback if no shared memory
+        }
+    }
+
+    OutputDebugStringA("[DLL] Hook Triggered!");
     return res;
 }
 
@@ -26,24 +80,19 @@ BOOL WINAPI HookedGetVolInfoW(LPCWSTR root, LPWSTR nameBuf, DWORD nameSize,
 void* GetIATSlot(HMODULE mod, const char* targetDll, const char* targetFunc) {
     PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)mod;
     PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)((BYTE*)mod + dos->e_lfanew);
-    
     DWORD importRVA = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
     if (!importRVA) return NULL;
-    
+
     PIMAGE_IMPORT_DESCRIPTOR imp = (PIMAGE_IMPORT_DESCRIPTOR)((BYTE*)mod + importRVA);
-    
     for (; imp->Name; imp++) {
         const char* dllName = (const char*)((BYTE*)mod + imp->Name);
         if (_stricmp(dllName, targetDll) == 0) {
             PIMAGE_THUNK_DATA thunk = (PIMAGE_THUNK_DATA)((BYTE*)mod + imp->FirstThunk);
             PIMAGE_THUNK_DATA orig = (PIMAGE_THUNK_DATA)((BYTE*)mod + imp->OriginalFirstThunk);
-            
             for (int i = 0; orig[i].u1.AddressOfData; i++) {
                 if (!(orig[i].u1.Ordinal & IMAGE_ORDINAL_FLAG)) {
                     PIMAGE_IMPORT_BY_NAME name = (PIMAGE_IMPORT_BY_NAME)((BYTE*)mod + orig[i].u1.AddressOfData);
-                    if (_stricmp((char*)name->Name, targetFunc) == 0) {
-                        return &thunk[i]; // Return address of the pointer in IAT
-                    }
+                    if (_stricmp((char*)name->Name, targetFunc) == 0) return &thunk[i];
                 }
             }
         }
@@ -56,21 +105,20 @@ extern "C" __declspec(dllexport) BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reas
         DisableThreadLibraryCalls(hInst);
         OutputDebugStringA("[DLL] Loaded Successfully!");
 
-        // Get Real Address
+        // 1. Read Shared Memory FIRST
+        ReadHwidSharedMemory();
+
+        // 2. Setup Hook
         HMODULE hKernel = GetModuleHandleA("kernel32.dll");
         RealGetVolInfoW = (GetVolInfoW_t)GetProcAddress(hKernel, "GetVolumeInformationW");
-
-        // Find IAT Slot in the MAIN EXE
         void* slot = GetIATSlot(GetModuleHandle(NULL), "kernel32.dll", "GetVolumeInformationW");
-        
+
         if (slot && RealGetVolInfoW) {
             DWORD oldProt;
             VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldProt);
-            *(void**)slot = (void*)HookedGetVolInfoW; // Patch IAT
+            *(void**)slot = (void*)HookedGetVolInfoW;
             VirtualProtect(slot, sizeof(void*), oldProt, &oldProt);
-            OutputDebugStringA("[DLL] Hook Installed Successfully!");
-        } else {
-            OutputDebugStringA("[DLL] Error: Could not find IAT slot.");
+            OutputDebugStringA("[DLL] Hook Installed!");
         }
     }
     return TRUE;
