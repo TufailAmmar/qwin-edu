@@ -1,57 +1,10 @@
-// Force Windows Vista+ API availability
 #define _WIN32_WINNT 0x0600
 #define WINVER 0x0600
 
 #include <windows.h>
+#include <iphlpapi.h> // Includes IP_ADAPTER_ADDRESSES
+#include <winioctl.h> // Includes STORAGE_DEVICE_DESCRIPTOR
 #include <stdio.h>
-
-// ============================================================
-// Manual Definitions for Older SDKs
-// If your compiler doesn't have these, we define them here.
-// ============================================================
-#ifndef IOCTL_STORAGE_QUERY_PROPERTY
-#define IOCTL_STORAGE_QUERY_PROPERTY 0x002D1400
-#endif
-
-typedef enum _STORAGE_PROPERTY_ID {
-    StorageDeviceProperty = 0
-} STORAGE_PROPERTY_ID, *PSTORAGE_PROPERTY_ID;
-
-typedef enum _STORAGE_QUERY_TYPE {
-    PropertyStandardQuery = 0
-} STORAGE_QUERY_TYPE, *PSTORAGE_QUERY_TYPE;
-
-typedef struct _STORAGE_PROPERTY_QUERY {
-    STORAGE_PROPERTY_ID PropertyId;
-    STORAGE_QUERY_TYPE QueryType;
-    UCHAR AdditionalParameters[1];
-} STORAGE_PROPERTY_QUERY, *PSTORAGE_PROPERTY_QUERY;
-
-typedef struct _STORAGE_DEVICE_DESCRIPTOR {
-    ULONG Version;
-    ULONG Size;
-    UCHAR DeviceType;
-    UCHAR DeviceTypeModifier;
-    BOOLEAN RemovableMedia;
-    BOOLEAN CommandQueueing;
-    ULONG VendorIdOffset;
-    ULONG ProductIdOffset;
-    ULONG ProductRevisionOffset;
-    ULONG SerialNumberOffset;
-    ULONG BusType;
-    ULONG RawPropertiesLength;
-    UCHAR RawDeviceProperties[1];
-} STORAGE_DEVICE_DESCRIPTOR, *PSTORAGE_DEVICE_DESCRIPTOR;
-
-// Minimal definition for MAC Address hooking if IPHLPAPI is missing
-typedef struct _MY_IP_ADAPTER_ADDRESSES {
-    ULONG Length;
-    DWORD IfIndex;
-    struct _MY_IP_ADAPTER_ADDRESSES *Next;
-    CHAR AdapterName[256];
-    BYTE PhysicalAddress[8];
-    ULONG PhysicalAddressLength;
-} MY_IP_ADAPTER_ADDRESSES, *PMY_IP_ADAPTER_ADDRESSES;
 
 // ============================================================
 // Shared Memory Struct (Matches irfan_hwid.bin)
@@ -99,7 +52,6 @@ static DeviceIoControl_t RealDeviceIoControl = NULL;
 typedef LONG (WINAPI *RegQueryValueExW_t)(HKEY, LPCWSTR, LPDWORD, LPDWORD, LPBYTE, LPDWORD);
 static RegQueryValueExW_t RealRegQueryValueExW = NULL;
 
-// We use a generic pointer for GetAdaptersAddresses to avoid SDK dependency issues
 typedef ULONG (WINAPI *GetAdaptersAddr_t)(ULONG, ULONG, PVOID, PVOID, PULONG);
 static GetAdaptersAddr_t RealGetAdaptersAddr = NULL;
 
@@ -129,10 +81,7 @@ static void ReadHwidSharedMemory() {
 BOOL WINAPI HookedGetVolInfoW(LPCWSTR root, LPWSTR nameBuf, DWORD nameSize,
                               LPDWORD serial, LPDWORD maxComp, LPDWORD flags,
                               LPWSTR fsName, DWORD fsSize) {
-    // Call REAL API first
     BOOL res = RealGetVolInfoW(root, nameBuf, nameSize, serial, maxComp, flags, fsName, fsSize);
-
-    // Then Spoof
     if (g_hwidCached && serial) {
         *serial = g_cachedHwid.Volume_Serial;
     }
@@ -162,15 +111,14 @@ BOOL WINAPI HookedDeviceIoControl(HANDLE hDevice, DWORD dwCode, LPVOID inBuf, DW
                                   LPVOID outBuf, DWORD outSize, LPDWORD bytesRet, LPOVERLAPPED overlapped) {
     BOOL res = RealDeviceIoControl(hDevice, dwCode, inBuf, inSize, outBuf, outSize, bytesRet, overlapped);
 
-    // Spoof Disk Serial
-    if (g_hwidCached && dwCode == IOCTL_STORAGE_QUERY_PROPERTY && outBuf && bytesRet) {
+    // Spoof Disk Serial (IOCTL_STORAGE_QUERY_PROPERTY is 0x2D1400)
+    if (g_hwidCached && dwCode == 0x2D1400 && outBuf && bytesRet && *bytesRet >= sizeof(STORAGE_DEVICE_DESCRIPTOR)) {
         PSTORAGE_DEVICE_DESCRIPTOR desc = (PSTORAGE_DEVICE_DESCRIPTOR)outBuf;
-        // Check if it's a valid descriptor and has a serial offset
-        if (desc->Version >= sizeof(STORAGE_DEVICE_DESCRIPTOR) && desc->SerialNumberOffset != 0) {
+        if (desc->SerialNumberOffset != 0) {
             char ansiSerial[128] = {0};
             WideCharToMultiByte(CP_ACP, 0, g_cachedHwid.Disk_Serial, -1, ansiSerial, sizeof(ansiSerial), NULL, NULL);
 
-            // Ensure we don't write out of bounds
+            // Safety check before writing
             if (desc->SerialNumberOffset + strlen(ansiSerial) < outSize) {
                 char* dest = (char*)outBuf + desc->SerialNumberOffset;
                 strcpy(dest, ansiSerial);
@@ -195,32 +143,21 @@ LONG WINAPI HookedRegQueryValueExW(HKEY hKey, LPCWSTR valName, LPDWORD reserved,
     return res;
 }
 
-// Generic MAC Hook using PVOID to avoid SDK struct issues
 ULONG WINAPI HookedGetAdaptersAddr(ULONG family, ULONG flags, PVOID reserved, PVOID buf, PULONG outLen) {
     ULONG res = RealGetAdaptersAddr(family, flags, reserved, buf, outLen);
 
-    if (g_hwidCached && buf && res == 0) {
-        // We treat 'buf' as a linked list of adapters.
-        // The first field of IP_ADAPTER_ADDRESSES is 'Length' (ULONG).
-        PMY_IP_ADAPTER_ADDRESSES pCurr = (PMY_IP_ADAPTER_ADDRESSES)buf;
-
+    if (g_hwidCached && buf && res == NO_ERROR) {
+        PIP_ADAPTER_ADDRESSES pCurr = (IP_ADAPTER_ADDRESSES*)buf;
         while (pCurr) {
-            // Safety check: ensure Length is reasonable
-            if (pCurr->Length >= sizeof(MY_IP_ADAPTER_ADDRESSES)) {
+            if (pCurr->PhysicalAddressLength > 0) {
                 const WCHAR* macStr = g_cachedHwid.MAC_Address;
-                // Parse "00:1A:2B..." into bytes
                 for (int i = 0; i < 6 && macStr[i*3]; i++) {
                     WCHAR hex[3] = { macStr[i*3], macStr[i*3+1], 0 };
                     pCurr->PhysicalAddress[i] = (BYTE)wcstol(hex, NULL, 16);
                 }
                 pCurr->PhysicalAddressLength = 6;
-
-                // Move to next adapter (Next pointer is at offset 8 in standard struct,
-                // but in our minimal struct it's at offset 8 too)
-                pCurr = pCurr->Next;
-            } else {
-                break;
             }
+            pCurr = pCurr->Next;
         }
     }
     return res;
