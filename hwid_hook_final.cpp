@@ -30,8 +30,14 @@
 #pragma comment(linker, "/EXPORT:VerQueryValueW=C:\\Windows\\System32\\version.VerQueryValueW")
 
 // ============================================================
-// Manual PEB Definitions (Required for Aggressive Hooking)
+// Manual Internal Definitions (To avoid missing header errors)
 // ============================================================
+typedef struct _UNICODE_STRING {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR  Buffer;
+} UNICODE_STRING, *PUNICODE_STRING;
+
 typedef struct _PEB_LDR_DATA {
     BYTE Reserved1[8];
     PVOID Reserved2[3];
@@ -47,7 +53,6 @@ typedef struct _LDR_DATA_TABLE_ENTRY {
     ULONG SizeOfImage;
     UNICODE_STRING FullDllName;
     UNICODE_STRING BaseDllName;
-    // ... remaining fields omitted for brevity
 } LDR_DATA_TABLE_ENTRY, *PLDR_DATA_TABLE_ENTRY;
 
 typedef struct _PEB {
@@ -56,7 +61,6 @@ typedef struct _PEB {
     BYTE Reserved2[1];
     PVOID Reserved3[2];
     PPEB_LDR_DATA Ldr;
-    // ... remaining fields omitted
 } PEB, *PPEB;
 
 // ============================================================
