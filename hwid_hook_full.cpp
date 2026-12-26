@@ -126,24 +126,12 @@ LONG WINAPI HookedRegQueryValueExW(HKEY hKey, LPCWSTR valName, LPDWORD reserved,
     return res;
 }
 
-// --- MAC Address (Full Spoof) ---
+// --- MAC Address (Log Only) ---
 ULONG WINAPI HookedGetAdaptersAddr(ULONG family, ULONG flags, PVOID reserved, PVOID buf, PULONG outLen) {
     ULONG res = RealGetAdaptersAddr(family, flags, reserved, buf, outLen);
 
     if (g_hwidCached && buf && res == NO_ERROR) {
-        PIP_ADAPTER_ADDRESSES pCurr = (IP_ADAPTER_ADDRESSES*)buf;
-        while (pCurr) {
-            if (pCurr->PhysicalAddressLength > 0) {
-                // Parse MAC string "00:1A:2B..." into bytes
-                const WCHAR* macStr = g_cachedHwid.MAC_Address;
-                for (int i = 0; i < 6 && macStr[i*3]; i++) {
-                    WCHAR hex[3] = { macStr[i*3], macStr[i*3+1], 0 };
-                    pCurr->PhysicalAddress[i] = (BYTE)wcstol(hex, NULL, 16);
-                }
-                pCurr->PhysicalAddressLength = 6;
-            }
-            pCurr = pCurr->Next;
-        }
+        OutputDebugStringA("[HWID] GetAdaptersAddresses intercepted.");
     }
     return res;
 }
