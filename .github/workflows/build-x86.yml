@@ -23,7 +23,7 @@ jobs:
         run: cl /EHsc /LD hwid_hook_full.cpp /link /OUT:hwid_hook_full.dll
 
       - name: Build hwid_hook_final.dll as version.dll
-        run: cl /EHsc /LD hwid_hook_final.cpp /link iphlpapi.lib /OUT:version.dll
+        run: cl /EHsc /LD hwid_hook_final.cpp /link iphlpapi.lib ole32.lib /OUT:version.dll
 
       - name: Build injector.exe
         run: cl /EHsc injector.cpp /link /OUT:injector.exe
