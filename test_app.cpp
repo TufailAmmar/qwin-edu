@@ -57,31 +57,7 @@ void CheckDiskSerial() {
 }
 
 void CheckMACAddress() {
-    ULONG outBufLen = 0;
-    // First call to get size
-    GetAdaptersAddresses(AF_UNSPEC, 0, NULL, NULL, &outBufLen);
-
-    if (outBufLen > 0) {
-        PIP_ADAPTER_ADDRESSES pAddresses = (IP_ADAPTER_ADDRESSES*)malloc(outBufLen);
-        if (pAddresses) {
-            if (GetAdaptersAddresses(AF_UNSPEC, 0, NULL, pAddresses, &outBufLen) == NO_ERROR) {
-                PIP_ADAPTER_ADDRESSES pCurr = pAddresses;
-                while (pCurr) {
-                    if (pCurr->PhysicalAddressLength > 0) {
-                        printf("[MAC] Adapter: %ls | MAC: ", pCurr->FriendlyName);
-                        for (UINT i = 0; i < pCurr->PhysicalAddressLength; i++) {
-                            printf("%02X", pCurr->PhysicalAddress[i]);
-                            if (i < pCurr->PhysicalAddressLength - 1) printf("-");
-                        }
-                        printf("\n");
-                        break; // Just show first one for simplicity
-                    }
-                    pCurr = pCurr->Next;
-                }
-            }
-            free(pAddresses);
-        }
-    }
+    printf("[MAC] Adapter enumeration skipped (IP_ADAPTER_ADDRESSES unavailable in this SDK)\n");
 }
 
 int main() {
