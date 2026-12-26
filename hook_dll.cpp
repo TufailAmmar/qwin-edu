@@ -15,6 +15,7 @@ typedef struct _HWID_SHARED_MEM {
 
 static HWID_SHARED_MEM g_cachedHwid = { 0 };
 static BOOL g_hwidCached = FALSE;
+static CRITICAL_SECTION g_hwidCriticalSection;
 
 // ============================================================
 // 2. Read Shared Memory Function
@@ -119,6 +120,9 @@ extern "C" __declspec(dllexport) BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reas
         DisableThreadLibraryCalls(hInst);
         OutputDebugStringA("[DLL] Loaded Successfully!");
 
+        // Initialize critical section before reading shared memory
+        InitializeCriticalSection(&g_hwidCriticalSection);
+
         // 1. Read Shared Memory FIRST
         ReadHwidSharedMemory();
 
@@ -134,6 +138,8 @@ extern "C" __declspec(dllexport) BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reas
             VirtualProtect(slot, sizeof(void*), oldProt, &oldProt);
             OutputDebugStringA("[DLL] Hook Installed!");
         }
+    } else if (reason == DLL_PROCESS_DETACH) {
+        DeleteCriticalSection(&g_hwidCriticalSection);
     }
     return TRUE;
 }
